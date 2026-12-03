@@ -10,6 +10,8 @@
 #include <android-base/logging.h>
 #include <android-base/parseint.h>
 #include <android-base/stringprintf.h>
+#include <android-base/strings.h>
+#include <vector>
 #include "../Utils.h"
 
 namespace aidl {
@@ -17,7 +19,15 @@ namespace vendor {
 namespace lineage {
 namespace accessories {
 
+// Enables the pen scan of the touch panel, ignored by the driver while the pen is charging
 static const std::string kPenEnabledPath = "/sys/touchpanel/pen";
+
+static const std::string kInputUeventMatch = "SUBSYSTEM=input";
+
+// PRODUCT of the pen input devices, as bus/vendor/product/version in hex
+static const std::vector<std::string> kPenInputProducts = {
+        "5/1915/4d81/",  // Xiaomi Smart Pen
+};
 
 static const std::string kWirelessPath = "/sys/class/power_supply/wireless/";
 static const std::string kPenChargeStatePath = kWirelessPath + "reverse_pen_chg_state";
@@ -60,7 +70,11 @@ XiaomiSmartPen::XiaomiSmartPen()
                             onWirelessChanged(getValue(environment, kPenChargeStateKey),
                                               getValue(environment, kPenMacKey),
                                               getValue(environment, kPenSocKey));
-                        }) {
+                        }),
+      mInputListener(kInputUeventMatch,
+                     [this](const UeventListener::Environment& environment) {
+                         onInputChanged(environment);
+                     }) {
     mAccessoryInfo = {
             .id = "active_pen:internal:1",
             .type = AccessoryType::ACTIVE_PEN,
@@ -73,9 +87,14 @@ XiaomiSmartPen::XiaomiSmartPen()
             .dataLink = std::nullopt,
     };
 
-    onEnabledChanged();
+    {
+        std::lock_guard lock(mDataMutex);
+        updatePenInputLocked();
+        updateStatus();
+    }
 
     mWirelessListener.start();
+    mInputListener.start();
 
     // The pen might have been attached before we started listening
     std::string chargeState, mac, soc;
@@ -88,13 +107,9 @@ XiaomiSmartPen::XiaomiSmartPen()
 ::ndk::ScopedAStatus XiaomiSmartPen::setEnabled(bool enabled) {
     std::lock_guard lock(mDataMutex);
 
-    if (!writeToFile(kPenEnabledPath, enabled ? "1" : "0")) {
-        LOG(ERROR) << "Failed to write to " << kPenEnabledPath;
-        return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
-    }
-
     mEnabled = enabled;
 
+    updatePenInputLocked();
     updateStatus();
 
     return ::ndk::ScopedAStatus::ok();
@@ -119,15 +134,46 @@ void XiaomiSmartPen::updateStatus() {
     onAccessoryStatusUpdated();
 }
 
-void XiaomiSmartPen::onEnabledChanged() {
-    std::lock_guard lock(mDataMutex);
-
-    if (!readFromFile(kPenEnabledPath, mEnabled)) {
-        LOG(ERROR) << "Failed to read from " << kPenEnabledPath;
+void XiaomiSmartPen::updatePenInputLocked() {
+    bool enabled = mEnabled && !mPenInputDevices.empty();
+    if (mPenInputEnabled == enabled) {
         return;
     }
 
-    updateStatus();
+    if (!writeToFile(kPenEnabledPath, enabled ? "1" : "0")) {
+        LOG(ERROR) << "Failed to write to " << kPenEnabledPath;
+        return;
+    }
+
+    LOG(INFO) << "Pen input " << (enabled ? "enabled" : "disabled");
+    mPenInputEnabled = enabled;
+}
+
+void XiaomiSmartPen::onInputChanged(const UeventListener::Environment& environment) {
+    std::string action = getValue(environment, "ACTION");
+    std::string devPath = getValue(environment, "DEVPATH");
+    if (devPath.empty()) {
+        return;
+    }
+
+    std::lock_guard lock(mDataMutex);
+
+    if (action == "add") {
+        std::string product = getValue(environment, "PRODUCT");
+        for (const auto& penProduct : kPenInputProducts) {
+            if (::android::base::StartsWith(product, penProduct)) {
+                LOG(INFO) << "Pen connected: " << devPath;
+                mPenInputDevices.insert(devPath);
+                break;
+            }
+        }
+    } else if (action == "remove" && mPenInputDevices.erase(devPath) > 0) {
+        LOG(INFO) << "Pen disconnected: " << devPath;
+    } else {
+        return;
+    }
+
+    updatePenInputLocked();
 }
 
 void XiaomiSmartPen::onWirelessChanged(const std::string& chargeState, const std::string& mac,
